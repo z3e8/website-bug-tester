@@ -8,12 +8,18 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from browser_use import Agent, Browser, BrowserConfig
 from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
+from rich.console import Console
+from rich.panel import Panel
+from rich.text import Text
 
 load_dotenv()
+
+console = Console()
 
 # ---------------------------------------------------------------------------
 # Task prompts
@@ -33,9 +39,10 @@ Steps to follow:
 4. Submit the form
 5. Observe the result — did it succeed? Any error messages? Broken UI?
 
-Be thorough. After each action note what you did and what happened.
-At the very end, write a clear summary starting with PASSED or FAILED and explain why.
-List any bugs or unexpected behavior you found.""",
+After each action, note exactly what you did and what happened.
+Note any JavaScript console errors you see mentioned in page content.
+At the very end write a clear SUMMARY that starts with PASSED or FAILED.
+List each bug found as: - [High/Medium/Low] <description>""",
 
     "checkout": """\
 You are a QA engineer testing the checkout/purchase flow on {url}.
@@ -47,25 +54,36 @@ Steps to follow:
 4. Proceed to checkout
 5. Observe the result — did the flow work? Any errors? Broken UI?
 
-If forms require payment details, use test values (e.g. card 4242 4242 4242 4242).
+Use test values if payment details are required (card: 4242 4242 4242 4242, any future expiry, any CVV).
 Note every action and result.
-At the very end, write a clear summary starting with PASSED or FAILED and explain why.
-List any bugs or unexpected behavior you found.""",
+At the very end write a clear SUMMARY that starts with PASSED or FAILED.
+List each bug found as: - [High/Medium/Low] <description>""",
 
     "general": """\
 You are a QA engineer doing a general health check on {url}.
 
 Steps to follow:
-1. Navigate to {url} and confirm the homepage loads
-2. Check for broken images, layout issues, or console errors
-3. Click through the main navigation links — do they all work?
+1. Navigate to {url} and confirm the homepage loads correctly
+2. Check for broken images, layout issues, or error messages on the page
+3. Click through the main navigation links — note any that are broken or 404
 4. Try the site's primary action (sign up, search, browse, etc.)
-5. Note any error messages, dead links, or broken UI
+5. Look for JavaScript errors mentioned anywhere on the page
 
 Note every action and result.
-At the very end, write a clear summary of the overall site health.
-List any bugs or issues you found, ordered by severity.""",
+At the very end write a clear SUMMARY of overall site health.
+List each bug/issue found as: - [High/Medium/Low] <description>""",
 }
+
+CUSTOM_TASK_WRAPPER = """\
+You are a QA engineer testing {url}.
+
+Your specific task: {task}
+
+As you work through the task:
+- Note every action you take and every result you observe
+- Look for error messages, broken UI, console errors, unexpected behavior
+- At the very end write a clear SUMMARY that starts with PASSED or FAILED
+- List each bug found as: - [High/Medium/Low] <description>"""
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +97,7 @@ class TestStep:
     action: str
     result: str
     screenshot: str | None = None  # relative path to saved screenshot
+    is_error: bool = False
 
 
 @dataclass
@@ -87,8 +106,68 @@ class TestRun:
     test_type: str
     passed: bool | None  # None = inconclusive
     steps: list[TestStep] = field(default_factory=list)
+    console_errors: list[str] = field(default_factory=list)
     summary: str = ""
+    video_path: str | None = None
     timestamp: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d_%H%M%S"))
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _format_action(action) -> str:
+    """Turn a browser-use action into a human-readable string."""
+    if not isinstance(action, dict):
+        return str(action)
+    parts = []
+    for name, params in action.items():
+        readable = {
+            "go_to_url": lambda p: f"Navigate → {p.get('url', '')}",
+            "click_element": lambda p: f"Click element #{p.get('index', '')}",
+            "input_text": lambda p: f"Type '{p.get('text', '')}'",
+            "extract_content": lambda p: "Extract page content",
+            "scroll_down": lambda p: "Scroll down",
+            "scroll_up": lambda p: "Scroll up",
+            "go_back": lambda p: "Go back",
+            "done": lambda p: f"Done — {p.get('text', '')}",
+        }
+        formatter = readable.get(name)
+        if formatter and isinstance(params, dict):
+            parts.append(formatter(params))
+        elif isinstance(params, dict):
+            detail = ", ".join(f"{k}={v!r}" for k, v in list(params.items())[:3])
+            parts.append(f"{name}({detail})")
+        else:
+            parts.append(f"{name}")
+    return "; ".join(parts) if parts else "observe"
+
+
+def _make_step_callback() -> Callable:
+    """Returns a callback that prints live step output via Rich."""
+    def on_step(state, output, step_num: int) -> None:
+        action_label = "thinking..."
+        try:
+            if output and output.action:
+                actions = output.action
+                if actions:
+                    action_label = _format_action(
+                        actions[0] if isinstance(actions[0], dict) else {str(actions[0]): {}}
+                    )
+        except Exception:
+            pass
+
+        url_hint = ""
+        try:
+            if state and state.url:
+                url_hint = f"[dim] ({state.url[:60]}...)[/dim]" if len(state.url) > 60 else f"[dim] ({state.url})[/dim]"
+        except Exception:
+            pass
+
+        console.print(f"  [bold cyan][{step_num:2d}][/bold cyan] {action_label}{url_hint}")
+
+    return on_step
 
 
 # ---------------------------------------------------------------------------
@@ -96,69 +175,105 @@ class TestRun:
 # ---------------------------------------------------------------------------
 
 
-def _format_action(action_dict: dict) -> str:
-    """Turn a browser-use action dict into a readable string."""
-    parts = []
-    for name, params in action_dict.items():
-        if isinstance(params, dict):
-            detail = ", ".join(f"{k}={v!r}" for k, v in params.items())
-            parts.append(f"{name}({detail})")
-        else:
-            parts.append(f"{name}({params!r})")
-    return "; ".join(parts) if parts else "observe"
-
-
-async def run_test(url: str, test_type: str = "general") -> TestRun:
-    if test_type not in TASK_PROMPTS:
+async def run_test(
+    url: str,
+    test_type: str = "general",
+    custom_task: str | None = None,
+    record_video: bool = False,
+) -> TestRun:
+    if not custom_task and test_type not in TASK_PROMPTS:
         raise ValueError(f"Unknown test type: {test_type!r}. Choose from {list(TASK_PROMPTS)}")
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     screenshots_dir = Path("screenshots") / ts
     screenshots_dir.mkdir(parents=True, exist_ok=True)
 
-    task = TASK_PROMPTS[test_type].format(url=url, ts=ts)
+    # Build task prompt
+    if custom_task:
+        task = CUSTOM_TASK_WRAPPER.format(url=url, task=custom_task)
+        display_type = "custom"
+    else:
+        task = TASK_PROMPTS[test_type].format(url=url, ts=ts)
+        display_type = test_type
 
     model = os.getenv("MODEL", "claude-opus-4-6")
-    llm = ChatAnthropic(
-        model=model,
-        api_key=os.environ["ANTHROPIC_API_KEY"],
-        temperature=0,
-    )
+    llm = ChatAnthropic(model=model, api_key=os.environ["ANTHROPIC_API_KEY"], temperature=0)
 
     headless = os.getenv("HEADLESS", "false").lower() == "true"
-    browser = Browser(config=BrowserConfig(headless=headless))
 
-    print(f"  Model  : {model}")
-    print(f"  Browser: {'headless' if headless else 'visible'}")
-    print(f"  Task   : {test_type} on {url}")
-    print()
+    # Build browser config
+    browser_kwargs: dict = {"headless": headless}
+    video_dir: Path | None = None
+    if record_video:
+        video_dir = Path("videos") / ts
+        video_dir.mkdir(parents=True, exist_ok=True)
 
-    agent = Agent(task=task, llm=llm, browser=browser)
+    try:
+        from browser_use.browser.context import BrowserContextConfig
+        ctx_cfg = BrowserContextConfig(record_video_dir=str(video_dir)) if video_dir else None
+        browser = Browser(config=BrowserConfig(headless=headless, new_context_config=ctx_cfg))
+    except Exception:
+        browser = Browser(config=BrowserConfig(headless=headless))
+        if record_video:
+            console.print("[yellow]  [warn] Video recording not supported in this browser-use version[/yellow]")
+            record_video = False
+
+    console.print(f"  [dim]Model  :[/dim] {model}")
+    console.print(f"  [dim]Browser:[/dim] {'headless' if headless else 'visible'}")
+    console.print(f"  [dim]Test   :[/dim] {display_type} on {url}")
+    if record_video:
+        console.print(f"  [dim]Video  :[/dim] {video_dir}")
+    console.print()
+
+    step_callback = _make_step_callback()
+
+    try:
+        agent = Agent(
+            task=task,
+            llm=llm,
+            browser=browser,
+            register_new_step_callback=step_callback,
+        )
+    except TypeError:
+        # Older browser-use without register_new_step_callback
+        agent = Agent(task=task, llm=llm, browser=browser)
+
     history = await agent.run(max_steps=30)
 
-    run = TestRun(url=url, test_type=test_type, passed=None, timestamp=ts)
+    run = TestRun(url=url, test_type=display_type, passed=None, timestamp=ts)
+
+    # Collect console errors from action results
+    console_errors: list[str] = []
+    for item in history.history:
+        if item.result:
+            for r in item.result:
+                if r.error:
+                    console_errors.append(r.error)
+    run.console_errors = console_errors
 
     # Build steps from history
     for i, item in enumerate(history.history):
-        # Describe the action(s) taken
         action_str = "think/observe"
-        if item.model_output and item.model_output.action:
-            action_str = "; ".join(
-                _format_action(a) if isinstance(a, dict) else str(a)
-                for a in item.model_output.action
-            )
+        try:
+            if item.model_output and item.model_output.action:
+                action_str = "; ".join(
+                    _format_action(a) for a in item.model_output.action
+                )
+        except Exception:
+            pass
 
-        # Collect results
-        result_parts = []
+        result_parts: list[str] = []
+        has_error = False
         if item.result:
             for r in item.result:
                 if r.extracted_content:
                     result_parts.append(r.extracted_content)
                 if r.error:
                     result_parts.append(f"ERROR: {r.error}")
-        result_str = " | ".join(result_parts) if result_parts else "ok"
+                    has_error = True
 
-        run.steps.append(TestStep(num=i + 1, action=action_str, result=result_str))
+        result_str = " | ".join(result_parts) if result_parts else "ok"
+        run.steps.append(TestStep(num=i + 1, action=action_str, result=result_str, is_error=has_error))
 
     # Save screenshots
     try:
@@ -169,9 +284,15 @@ async def run_test(url: str, test_type: str = "general") -> TestRun:
                 path.write_bytes(base64.b64decode(b64))
                 run.steps[i].screenshot = str(path)
     except Exception as e:
-        print(f"  [warn] Could not save screenshots: {e}")
+        console.print(f"[yellow]  [warn] Screenshots unavailable: {e}[/yellow]")
 
-    # Summary + pass/fail
+    # Find video file
+    if record_video and video_dir:
+        videos = list(video_dir.glob("*.webm"))
+        if videos:
+            run.video_path = str(videos[0])
+
+    # Summary + pass/fail from final result
     final = history.final_result() or ""
     run.summary = final.strip()
     lower = final.lower()
@@ -180,5 +301,9 @@ async def run_test(url: str, test_type: str = "general") -> TestRun:
     elif "failed" in lower or "fail" in lower:
         run.passed = False
 
-    await browser.close()
+    try:
+        await browser.close()
+    except Exception:
+        pass
+
     return run
