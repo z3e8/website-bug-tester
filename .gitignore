@@ -1,0 +1,14 @@
+ignored-docs/
+
+# Environment
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# Test output
+screenshots/
+reports/
