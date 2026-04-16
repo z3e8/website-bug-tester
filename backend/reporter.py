@@ -7,7 +7,7 @@ import html
 from datetime import datetime
 from pathlib import Path
 
-from agent import TestRun
+from .agent import TestRun
 
 # ---------------------------------------------------------------------------
 # Shared helpers

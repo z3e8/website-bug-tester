@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Website bug tester</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --danger: #f87171;
+      --warn: #fbbf24;
+      --ok: #4ade80;
+      --border: #334155;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .wrap { max-width: 880px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+    h1 { font-size: 1.35rem; font-weight: 700; margin: 0 0 0.5rem; }
+    p.lead { color: var(--muted); margin: 0 0 1.5rem; font-size: 0.95rem; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 0.35rem; }
+    input[type="url"], select, textarea {
+      width: 100%;
+      padding: 0.6rem 0.75rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0b1220;
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+    textarea { min-height: 72px; resize: vertical; font-family: inherit; }
+    .row { display: grid; gap: 1rem; margin-bottom: 1rem; }
+    @media (min-width: 560px) {
+      .row.cols-2 { grid-template-columns: 1fr 1fr; }
+    }
+    .checks { display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; color: var(--muted); }
+    button {
+      appearance: none;
+      border: none;
+      border-radius: 8px;
+      padding: 0.65rem 1.2rem;
+      font-weight: 600;
+      font-size: 0.95rem;
+      cursor: pointer;
+      background: var(--accent);
+      color: #0f172a;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .actions { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-top: 0.5rem; }
+    .status {
+      margin-top: 1.5rem;
+      padding: 1rem 1.1rem;
+      border-radius: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-size: 0.85rem;
+      color: var(--muted);
+      min-height: 2.5rem;
+    }
+    .feed {
+      margin-top: 1rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0b1220;
+      max-height: min(60vh, 520px);
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+      font-size: 0.8rem;
+      padding: 0.75rem 1rem;
+    }
+    .feed .line { margin: 0.35rem 0; white-space: pre-wrap; word-break: break-word; }
+    .feed .t-run_start { color: var(--accent); }
+    .feed .t-agent_step { color: #a5b4fc; }
+    .feed .t-step_result { color: #cbd5e1; }
+    .feed .t-bug { color: var(--warn); }
+    .feed .t-console_error { color: var(--danger); }
+    .feed .t-warning { color: var(--warn); }
+    .feed .t-run_complete { color: var(--ok); font-weight: 600; }
+    .feed .t-report_saved { color: #86efac; }
+    .feed .t-error { color: var(--danger); font-weight: 600; }
+    .summary-box {
+      margin-top: 1rem;
+      padding: 1rem 1.1rem;
+      border-radius: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      font-size: 0.9rem;
+      display: none;
+    }
+    .summary-box.visible { display: block; }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      margin-right: 0.35rem;
+    }
+    .badge-pass { background: #14532d; color: #bbf7d0; }
+    .badge-fail { background: #7f1d1d; color: #fecaca; }
+    .badge-inc { background: #713f12; color: #fef08a; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Website bug tester</h1>
+    <p class="lead">Enter a URL and run a preset flow. Progress streams here as the agent works, then step results and any parsed bugs appear.</p>
+
+    <form id="form" action="#" method="get">
+      <div class="row">
+        <div>
+          <label for="url">Page URL</label>
+          <input id="url" name="url" type="url" placeholder="https://example.com" required autocomplete="off" />
+        </div>
+      </div>
+      <div class="row cols-2">
+        <div>
+          <label for="test">Test preset</label>
+          <select id="test" name="test">
+            <option value="general" selected>General health check</option>
+            <option value="signup">Signup / registration</option>
+            <option value="checkout">Checkout</option>
+          </select>
+        </div>
+        <div class="checks" style="align-self: end; padding-bottom: 0.35rem;">
+          <label><input type="checkbox" id="record_video" /> Record video (slower)</label>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="task">Custom task (optional — overrides preset)</label>
+          <textarea id="task" name="task" placeholder='e.g. Test whether a user can reset their password'></textarea>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="submit" id="btn-run">Run test</button>
+        <button type="button" class="secondary" id="btn-stop" disabled>Stop</button>
+      </div>
+    </form>
+
+    <div class="status" id="status">Idle. Submit a URL to start.</div>
+    <div class="feed" id="feed" aria-live="polite" aria-relevant="additions"></div>
+    <div class="summary-box" id="summary"></div>
+  </div>
+
+  <script>
+    const form = document.getElementById("form");
+    const urlEl = document.getElementById("url");
+    const testEl = document.getElementById("test");
+    const taskEl = document.getElementById("task");
+    const recordVideoEl = document.getElementById("record_video");
+    const statusEl = document.getElementById("status");
+    const feedEl = document.getElementById("feed");
+    const summaryEl = document.getElementById("summary");
+    const btnRun = document.getElementById("btn-run");
+    const btnStop = document.getElementById("btn-stop");
+
+    let es = null;
+    let streamFinished = false;
+
+    function setRunning(running) {
+      btnRun.disabled = running;
+      btnStop.disabled = !running;
+    }
+
+    function appendLine(type, text) {
+      const div = document.createElement("div");
+      div.className = "line t-" + type;
+      div.textContent = text;
+      feedEl.appendChild(div);
+      feedEl.scrollTop = feedEl.scrollHeight;
+    }
+
+    function formatEvent(data) {
+      switch (data.type) {
+        case "run_start":
+          return `[start] ${data.test_type} on ${data.url} (model ${data.model})`;
+        case "agent_step":
+          return `[step ${data.step}] ${data.action}` + (data.url ? " — " + data.url : "");
+        case "step_result":
+          return `[result ${data.num}] ${data.action}\n  → ${data.result}` + (data.is_error ? " (error)" : "");
+        case "bug":
+          return `[bug ${data.severity}] ${data.description}`;
+        case "console_error":
+          return `[console] ${data.message}`;
+        case "warning":
+          return `[warn] ${data.message}`;
+        case "run_complete": {
+          const p = data.passed;
+          const label = p === true ? "PASSED" : p === false ? "FAILED" : "INCONCLUSIVE";
+          return `[done] ${label} — ${data.step_count} steps\n` + (data.summary || "");
+        }
+        case "report_saved":
+          return `[report] Markdown: ${data.markdown} · HTML: ${data.html}`;
+        case "stream_end":
+          return "";
+        case "error":
+          return `[error] ${data.message}`;
+        default:
+          return JSON.stringify(data);
+      }
+    }
+
+    function showSummary(data) {
+      if (data.type !== "run_complete") return;
+      summaryEl.classList.add("visible");
+      const p = data.passed;
+      let badgeClass = "badge-inc";
+      let label = "Inconclusive";
+      if (p === true) { badgeClass = "badge-pass"; label = "Passed"; }
+      if (p === false) { badgeClass = "badge-fail"; label = "Failed"; }
+      summaryEl.innerHTML =
+        '<span class="badge ' + badgeClass + '">' + label + '</span>' +
+        '<div style="margin-top:0.75rem">' + escapeHtml(data.summary || "") + "</div>";
+    }
+
+    function escapeHtml(s) {
+      const d = document.createElement("div");
+      d.textContent = s;
+      return d.innerHTML;
+    }
+
+    function stopStream() {
+      if (es) {
+        es.close();
+        es = null;
+      }
+      setRunning(false);
+    }
+
+    btnStop.addEventListener("click", () => {
+      stopStream();
+      statusEl.textContent = "Stopped by user.";
+    });
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      stopStream();
+
+      const url = urlEl.value.trim();
+      if (!url) return;
+
+      feedEl.innerHTML = "";
+      summaryEl.classList.remove("visible");
+      summaryEl.textContent = "";
+      streamFinished = false;
+
+      const params = new URLSearchParams();
+      params.set("url", url);
+      const task = taskEl.value.trim();
+      if (task) params.set("task", task);
+      else params.set("test", testEl.value);
+      if (recordVideoEl.checked) params.set("record_video", "true");
+
+      const src = "/api/run-stream?" + params.toString();
+      statusEl.textContent = "Connecting…";
+      setRunning(true);
+
+      es = new EventSource(src);
+
+      es.onopen = () => {
+        statusEl.textContent = "Streaming…";
+      };
+
+      es.onmessage = (ev) => {
+        let data;
+        try {
+          data = JSON.parse(ev.data);
+        } catch {
+          appendLine("warning", ev.data);
+          return;
+        }
+        if (data.type === "stream_end") {
+          streamFinished = true;
+          statusEl.textContent = "Finished.";
+          stopStream();
+          return;
+        }
+        appendLine(data.type, formatEvent(data));
+        if (data.type === "run_complete") showSummary(data);
+        if (data.type === "error") {
+          statusEl.textContent = "Error.";
+          stopStream();
+        }
+      };
+
+      es.onerror = () => {
+        if (!streamFinished) statusEl.textContent = "Connection closed or failed.";
+        stopStream();
+      };
+    });
+  </script>
+</body>
+</html>

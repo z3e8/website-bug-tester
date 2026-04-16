@@ -1,0 +1,10 @@
+# Minimal pip dependencies for website-bug-tester (CLI + web UI).
+# Install: pip install -r requirements-app.txt
+# (Use a virtualenv; your environment may already include these.)
+
+browser-use>=0.12
+anthropic
+python-dotenv
+rich
+fastapi
+uvicorn[standard]

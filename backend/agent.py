@@ -5,14 +5,14 @@ Core agent: uses browser-use to run test flows and returns structured results.
 import asyncio
 import base64
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from browser_use import Agent, Browser, BrowserConfig
+from browser_use import Agent, Browser, ChatAnthropic
 from dotenv import load_dotenv
-from langchain_anthropic import ChatAnthropic
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
@@ -144,8 +144,43 @@ def _format_action(action) -> str:
     return "; ".join(parts) if parts else "observe"
 
 
-def _make_step_callback() -> Callable:
-    """Returns a callback that prints live step output via Rich."""
+_BUG_LINE_RE = re.compile(
+    r"^\s*-\s*\[(High|Medium|Low)\]\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE
+)
+
+
+def _parse_bugs_from_text(text: str) -> list[dict]:
+    """Extract bug lines like '- [High] description' from agent output."""
+    out: list[dict] = []
+    for m in _BUG_LINE_RE.finditer(text or ""):
+        out.append(
+            {"severity": m.group(1).capitalize(), "description": m.group(2).strip()}
+        )
+    return out
+
+
+def _emit_event_sync(queue: asyncio.Queue | None, payload: dict) -> None:
+    """Schedule a queue put from sync code (e.g. browser-use step callback)."""
+    if queue is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.create_task(queue.put(payload))
+
+
+async def _stream_put(queue: asyncio.Queue | None, payload: dict) -> None:
+    if queue is None:
+        return
+    await queue.put(payload)
+
+
+def _make_step_callback(
+    event_queue: asyncio.Queue | None, *, quiet: bool
+) -> Callable:
+    """Returns a callback that prints live step output via Rich and/or streams events."""
+
     def on_step(state, output, step_num: int) -> None:
         action_label = "thinking..."
         try:
@@ -159,13 +194,30 @@ def _make_step_callback() -> Callable:
             pass
 
         url_hint = ""
+        current_url = ""
         try:
             if state and state.url:
-                url_hint = f"[dim] ({state.url[:60]}...)[/dim]" if len(state.url) > 60 else f"[dim] ({state.url})[/dim]"
+                current_url = state.url
+                url_hint = (
+                    f"[dim] ({state.url[:60]}...)[/dim]"
+                    if len(state.url) > 60
+                    else f"[dim] ({state.url})[/dim]"
+                )
         except Exception:
             pass
 
-        console.print(f"  [bold cyan][{step_num:2d}][/bold cyan] {action_label}{url_hint}")
+        if not quiet:
+            console.print(f"  [bold cyan][{step_num:2d}][/bold cyan] {action_label}{url_hint}")
+
+        _emit_event_sync(
+            event_queue,
+            {
+                "type": "agent_step",
+                "step": step_num,
+                "action": action_label,
+                "url": current_url,
+            },
+        )
 
     return on_step
 
@@ -180,6 +232,8 @@ async def run_test(
     test_type: str = "general",
     custom_task: str | None = None,
     record_video: bool = False,
+    event_queue: asyncio.Queue | None = None,
+    quiet: bool = False,
 ) -> TestRun:
     if not custom_task and test_type not in TASK_PROMPTS:
         raise ValueError(f"Unknown test type: {test_type!r}. Choose from {list(TASK_PROMPTS)}")
@@ -201,31 +255,40 @@ async def run_test(
 
     headless = os.getenv("HEADLESS", "false").lower() == "true"
 
-    # Build browser config
-    browser_kwargs: dict = {"headless": headless}
+    # browser-use 0.12+: Browser is BrowserSession; pass headless / record_video_dir directly
     video_dir: Path | None = None
     if record_video:
         video_dir = Path("videos") / ts
         video_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        from browser_use.browser.context import BrowserContextConfig
-        ctx_cfg = BrowserContextConfig(record_video_dir=str(video_dir)) if video_dir else None
-        browser = Browser(config=BrowserConfig(headless=headless, new_context_config=ctx_cfg))
-    except Exception:
-        browser = Browser(config=BrowserConfig(headless=headless))
+    browser_kw: dict = {"headless": headless}
+    if video_dir is not None:
+        browser_kw["record_video_dir"] = str(video_dir)
+    browser = Browser(**browser_kw)
+
+    if quiet:
+        pass
+    else:
+        console.print(f"  [dim]Model  :[/dim] {model}")
+        console.print(f"  [dim]Browser:[/dim] {'headless' if headless else 'visible'}")
+        console.print(f"  [dim]Test   :[/dim] {display_type} on {url}")
         if record_video:
-            console.print("[yellow]  [warn] Video recording not supported in this browser-use version[/yellow]")
-            record_video = False
+            console.print(f"  [dim]Video  :[/dim] {video_dir}")
+        console.print()
 
-    console.print(f"  [dim]Model  :[/dim] {model}")
-    console.print(f"  [dim]Browser:[/dim] {'headless' if headless else 'visible'}")
-    console.print(f"  [dim]Test   :[/dim] {display_type} on {url}")
-    if record_video:
-        console.print(f"  [dim]Video  :[/dim] {video_dir}")
-    console.print()
+    await _stream_put(
+        event_queue,
+        {
+            "type": "run_start",
+            "url": url,
+            "test_type": display_type,
+            "model": model,
+            "headless": headless,
+            "record_video": record_video,
+        },
+    )
 
-    step_callback = _make_step_callback()
+    step_callback = _make_step_callback(event_queue, quiet=quiet)
 
     try:
         agent = Agent(
@@ -284,7 +347,12 @@ async def run_test(
                 path.write_bytes(base64.b64decode(b64))
                 run.steps[i].screenshot = str(path)
     except Exception as e:
-        console.print(f"[yellow]  [warn] Screenshots unavailable: {e}[/yellow]")
+        if not quiet:
+            console.print(f"[yellow]  [warn] Screenshots unavailable: {e}[/yellow]")
+        await _stream_put(
+            event_queue,
+            {"type": "warning", "message": f"Screenshots unavailable: {e}"},
+        )
 
     # Find video file
     if record_video and video_dir:
@@ -305,5 +373,42 @@ async def run_test(
         await browser.close()
     except Exception:
         pass
+
+    # Stream structured step results and parsed bugs (after agent + browser finished)
+    for step in run.steps:
+        await _stream_put(
+            event_queue,
+            {
+                "type": "step_result",
+                "num": step.num,
+                "action": step.action,
+                "result": step.result,
+                "is_error": step.is_error,
+            },
+        )
+        for bug in _parse_bugs_from_text(step.result):
+            await _stream_put(
+                event_queue,
+                {
+                    "type": "bug",
+                    "step": step.num,
+                    "severity": bug["severity"],
+                    "description": bug["description"],
+                },
+            )
+
+    for err in run.console_errors:
+        await _stream_put(event_queue, {"type": "console_error", "message": err})
+
+    await _stream_put(
+        event_queue,
+        {
+            "type": "run_complete",
+            "passed": run.passed,
+            "summary": run.summary,
+            "step_count": len(run.steps),
+            "timestamp": run.timestamp,
+        },
+    )
 
     return run

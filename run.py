@@ -21,8 +21,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.rule import Rule
 
-from agent import run_test
-from reporter import generate_report
+from backend.agent import run_test
+from backend.reporter import generate_report
 
 console = Console()
 
