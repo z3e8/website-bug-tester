@@ -70,3 +70,4 @@ See [`demo_site/README.md`](demo_site/README.md) for the full list of planted bu
 | `ANTHROPIC_API_KEY` | required | Your Anthropic API key |
 | `MODEL` | `claude-opus-4-6` | LLM model to use |
 | `HEADLESS` | `false` | Hide the browser window |
+# website-bug-tester
